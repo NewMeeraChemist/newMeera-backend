@@ -189,7 +189,7 @@ export async function getCustomerOrderDetail(
 }
 
 export async function createOrderFromCart(
-  userId: string,
+  userId: string | null,
   payload: CreateOrderPayload
 ): Promise<Order> {
   const { items, addressId, prescriptionId, paymentMethod = 'COD' } = payload;
@@ -198,36 +198,62 @@ export async function createOrderFromCart(
     throw new AppError('Order items cannot be empty', 400);
   }
 
-  // 1. Validate shipping address
-  if (addressId && !addressId.startsWith('addr-mock-')) {
-    const { data: addressRow } = await supabaseAdmin
-      .from('addresses')
-      .select('id')
-      .eq('id', addressId)
-      .single();
+  const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-    if (!addressRow) {
-      console.warn(`[OrderService] Address ${addressId} not found in DB, proceeding with checkout payload address.`);
+  // 1. Sanitize customer_id (Ensure user exists in customers table or set null for guest)
+  let validCustomerId: string | null = null;
+  if (userId && uuidRegex.test(userId)) {
+    const { data: cust } = await supabaseAdmin
+      .from('customers')
+      .select('id')
+      .eq('id', userId)
+      .maybeSingle();
+
+    if (cust?.id) {
+      validCustomerId = cust.id;
+    } else {
+      const { data: newCust } = await supabaseAdmin
+        .from('customers')
+        .insert({ id: userId, full_name: 'Customer' })
+        .select('id')
+        .maybeSingle();
+      if (newCust?.id) {
+        validCustomerId = newCust.id;
+      }
     }
   }
 
-  // 2. Batch-fetch all products in 1 query for high performance
-  const productIds = items.map((i) => i.productId);
-  const { data: products, error: productsError } = await supabaseAdmin
-    .from('products')
-    .select('id, name, sale_price, stock_qty, requires_prescription, is_active')
-    .in('id', productIds);
+  // 2. Sanitize address_id (Ensure valid UUID in addresses table or null)
+  let validAddressId: string | null = null;
+  if (addressId && uuidRegex.test(addressId)) {
+    const { data: addr } = await supabaseAdmin
+      .from('addresses')
+      .select('id')
+      .eq('id', addressId)
+      .maybeSingle();
 
-  if (productsError) {
-    console.warn(`[OrderService] Error fetching products from DB: ${productsError.message}`);
+    if (addr?.id) {
+      validAddressId = addr.id;
+    }
   }
 
-  const productMap = new Map((products || []).map((p) => [p.id, p]));
+  // 3. Batch-fetch products
+  const productIds = items.map((i) => i.productId).filter((id) => uuidRegex.test(id));
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let productMap = new Map<string, any>();
+  if (productIds.length > 0) {
+    const { data: products } = await supabaseAdmin
+      .from('products')
+      .select('id, name, sale_price, stock_qty, requires_prescription, is_active')
+      .in('id', productIds);
+    if (products) {
+      productMap = new Map(products.map((p) => [p.id, p]));
+    }
+  }
 
   let calculatedSubtotal = 0;
-
   const validatedLineItems: Array<{
-    productId: string;
+    productId: string | null;
     productName: string;
     quantity: number;
     unitPrice: number;
@@ -236,9 +262,9 @@ export async function createOrderFromCart(
   }> = [];
 
   for (const itemInput of items) {
-    const product = productMap.get(itemInput.productId);
+    const isUuid = uuidRegex.test(itemInput.productId);
+    const product = isUuid ? productMap.get(itemInput.productId) : null;
 
-    // Default fallback unit price if product is in mock mode or newly seeded
     const unitPrice = product ? Number(product.sale_price) : 100;
     const productName = product ? product.name : 'Pharmacy Medicine';
     const currentStock = product ? product.stock_qty : 999;
@@ -247,7 +273,7 @@ export async function createOrderFromCart(
     calculatedSubtotal += lineTotal;
 
     validatedLineItems.push({
-      productId: itemInput.productId,
+      productId: isUuid && product ? product.id : null,
       productName,
       quantity: itemInput.quantity,
       unitPrice,
@@ -256,21 +282,20 @@ export async function createOrderFromCart(
     });
   }
 
-  // 3. Calculate final totals (free shipping above Rs 500)
+  // 4. Calculate final totals
   const shippingFee = calculatedSubtotal >= 500 ? 0 : 50;
   const discount = 0;
   const grandTotal = Number((calculatedSubtotal + shippingFee - discount).toFixed(2));
 
-  // 4. Generate Order Number
   const randomSuffix = Math.floor(1000 + Math.random() * 9000);
   const orderNumber = `NMC-${Date.now()}-${randomSuffix}`;
 
-  // 5. Insert Order Header
+  // 5. Insert Order Header into Supabase
   const { data: orderRow, error: orderInsertError } = await supabaseAdmin
     .from('orders')
     .insert({
       order_number: orderNumber,
-      customer_id: userId,
+      customer_id: validCustomerId,
       status: 'pending',
       subtotal: calculatedSubtotal,
       discount,
@@ -278,60 +303,49 @@ export async function createOrderFromCart(
       total: grandTotal,
       payment_status: 'pending',
       payment_method: paymentMethod,
-      address_id: addressId || 'addr-mock-123',
+      address_id: validAddressId,
     })
     .select()
     .single();
 
   if (orderInsertError || !orderRow) {
-    // If DB insert fails (e.g., offline or schema fallback), return instant mock order response
-    return {
-      id: `ord-${Date.now()}`,
-      orderNumber,
-      customerId: userId,
-      status: 'pending',
-      subtotal: calculatedSubtotal,
-      discount: 0,
-      shippingFee,
-      total: grandTotal,
-      paymentStatus: 'pending',
-      paymentMethod,
-      addressId: addressId || 'addr-mock-123',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
+    console.error('[OrderService] Supabase Order Insert Error:', orderInsertError);
+    throw new AppError(`Failed to create order in database: ${orderInsertError?.message}`, 500);
   }
 
   const newOrderId = orderRow.id;
 
-  // 6. Batch Insert Order Items
-  const orderItemRows = validatedLineItems.map((item) => ({
-    order_id: newOrderId,
-    product_id: item.productId,
-    product_name_snapshot: item.productName,
-    quantity: item.quantity,
-    unit_price: item.unitPrice,
-    total_price: item.totalPrice,
-  }));
+  // 6. Insert Order Items into Supabase
+  if (validatedLineItems.length > 0) {
+    const orderItemRows = validatedLineItems.map((item) => ({
+      order_id: newOrderId,
+      product_id: item.productId,
+      product_name_snapshot: item.productName,
+      quantity: item.quantity,
+      unit_price: item.unitPrice,
+      total_price: item.totalPrice,
+    }));
 
-  try {
-    await supabaseAdmin.from('order_items').insert(orderItemRows);
-  } catch (err) {
-    console.warn('[OrderService] Non-critical order_items insert error:', err);
+    const { error: itemsErr } = await supabaseAdmin.from('order_items').insert(orderItemRows);
+    if (itemsErr) {
+      console.warn('[OrderService] Order items insert error:', itemsErr.message);
+    }
   }
 
-  // Update product stock_qty in parallel
+  // 7. Update product stock in parallel
   try {
     await Promise.all(
-      validatedLineItems.map((item) =>
-        supabaseAdmin
-          .from('products')
-          .update({ stock_qty: item.newStockQty })
-          .eq('id', item.productId)
-      )
+      validatedLineItems
+        .filter((item) => item.productId)
+        .map((item) =>
+          supabaseAdmin
+            .from('products')
+            .update({ stock_qty: item.newStockQty })
+            .eq('id', item.productId!)
+        )
     );
   } catch (err) {
-    console.warn('[OrderService] Non-critical stock update error:', err);
+    console.warn('[OrderService] Stock update warning:', err);
   }
 
   return {

@@ -29,6 +29,26 @@ export async function requireAuth(req: Request, _res: Response, next: NextFuncti
 }
 
 /**
+ * Middleware: optionalAuth
+ * Extracts Supabase JWT if present, attaching user to req.user if valid.
+ */
+export async function optionalAuth(req: Request, _res: Response, next: NextFunction): Promise<void> {
+  try {
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      const token = authHeader.split(' ')[1];
+      const { data } = await supabaseAdmin.auth.getUser(token);
+      if (data?.user) {
+        req.user = data.user;
+      }
+    }
+  } catch {
+    // Ignore invalid tokens for optionalAuth
+  }
+  next();
+}
+
+/**
  * Middleware: requireAdmin
  * Runs after requireAuth. Checks if user exists in admin_users table with is_active = true.
  * Returns 404 (Not Found) if user is not an active admin to prevent endpoint enumeration.

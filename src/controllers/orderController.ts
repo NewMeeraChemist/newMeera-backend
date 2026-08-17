@@ -58,11 +58,8 @@ export async function createOrder(
   next: NextFunction
 ): Promise<void> {
   try {
-    if (!req.user) {
-      throw new AppError('Authentication required', 401);
-    }
-
-    const order = await orderService.createOrderFromCart(req.user.id, req.body);
+    const userId = req.user ? req.user.id : null;
+    const order = await orderService.createOrderFromCart(userId, req.body);
 
     res.status(201).json({
       success: true,
