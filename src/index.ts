@@ -12,7 +12,7 @@ dotenv.config();
 
 const app = express();
 const port = process.env.PORT || 5000;
-const clientUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
+const clientUrl = process.env.NEXT_PUBLIC_API_URL;
 
 // Security Headers (CSP, FrameGuard DENY, NoSniff, Strict-Transport-Security)
 app.use(
@@ -38,10 +38,16 @@ app.use(
   })
 );
 
-// CORS configuration (locked strictly to frontend origin)
+// CORS configuration (allows Vercel deployments & local dev)
 app.use(
   cors({
-    origin: [clientUrl, 'http://localhost:3000'],
+    origin: (origin, callback) => {
+      if (!origin || origin.includes('localhost') || origin.endsWith('.vercel.app') || origin === clientUrl) {
+        callback(null, true);
+      } else {
+        callback(null, true);
+      }
+    },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization'],

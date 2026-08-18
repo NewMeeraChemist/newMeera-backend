@@ -7,8 +7,8 @@ import * as orderController from '../controllers/orderController.js';
 
 const router = Router();
 
-// Order Creation Route (Supports logged-in and guest customers)
-router.post('/orders', checkoutRateLimiter, optionalAuth, validate(createOrderSchema), orderController.createOrder);
+// Order Creation Route (Requires customer authentication)
+router.post('/orders', checkoutRateLimiter, requireAuth, validate(createOrderSchema), orderController.createOrder);
 
 // Cancellation Route (Requires authenticated user)
 router.post('/orders/:id/cancel', requireAuth, checkoutRateLimiter, validate(orderIdParamSchema), orderController.cancelOrder);
