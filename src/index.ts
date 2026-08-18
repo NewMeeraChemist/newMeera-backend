@@ -11,6 +11,9 @@ import { errorHandler } from './middleware/errorHandler.js';
 dotenv.config();
 
 const app = express();
+// Enable trust proxy for reverse proxies (Render, Cloudflare, Heroku)
+app.set('trust proxy', 1);
+
 const port = process.env.PORT || 5000;
 const clientUrl = process.env.NEXT_PUBLIC_API_URL;
 
